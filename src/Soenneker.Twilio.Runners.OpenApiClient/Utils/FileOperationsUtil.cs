@@ -12,6 +12,7 @@ using Soenneker.Utils.Process.Abstract;
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Extensions.ValueTask;
@@ -23,8 +24,11 @@ using System.Collections.Generic;
 namespace Soenneker.Twilio.Runners.OpenApiClient.Utils;
 
 /// <inheritdoc cref="IFileOperationsUtil" />
-public sealed class FileOperationsUtil : IFileOperationsUtil
+public sealed partial class FileOperationsUtil : IFileOperationsUtil
 {
+    [GeneratedRegex("""("example"\s*:\s*")AC[0-9a-fA-F]{32}(?=")""")]
+    private static partial Regex AccountSidExample();
+
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IConfiguration _configuration;
     private readonly IGitUtil _gitUtil;
@@ -84,6 +88,8 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
         OpenApiDocument mergedOpenApiDocument = await _openApiMerger.MergeDirectory(openApiDirectory, cancellationToken);
         string mergedOpenApiJson = _openApiMerger.ToJson(mergedOpenApiDocument);
+        // Upstream schema examples sometimes contain account-specific Twilio SIDs.
+        mergedOpenApiJson = AccountSidExample().Replace(mergedOpenApiJson, "${1}AC00000000000000000000000000000000");
 
         await _fileUtil.Write(openApiFilePath, mergedOpenApiJson, true, cancellationToken);
         await _openApiFixer.Fix(openApiFilePath, fixedFilePath, cancellationToken);
