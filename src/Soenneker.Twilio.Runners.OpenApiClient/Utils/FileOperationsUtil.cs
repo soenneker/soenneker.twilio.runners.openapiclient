@@ -26,6 +26,11 @@ namespace Soenneker.Twilio.Runners.OpenApiClient.Utils;
 /// <inheritdoc cref="IFileOperationsUtil" />
 public sealed partial class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     [GeneratedRegex("""("example"\s*:\s*")AC[0-9a-fA-F]{32}(?=")""")]
     private static partial Regex AccountSidExample();
 
@@ -101,26 +106,30 @@ public sealed partial class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "TwilioOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
-        await BuildAndPush(gitDirectory, cancellationToken).NoSync();
+        await BuildAndPush(gitDirectory, srcDirectory, cancellationToken).NoSync();
     }
 
     private static (string gitUrl, string? repositorySubdirectory) ResolveGitRepositorySource(string source)
     {
         if (Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
         {
-            string[] segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-
-            if (segments.Length >= 2)
+            ReadOnlySpan<char> path = uri.AbsolutePath;
+            Span<Range> segments = stackalloc Range[5];
+            int count = path.Split(segments, '/', StringSplitOptions.RemoveEmptyEntries);
+            if (count >= 2)
             {
-                string gitUrl = $"https://github.com/{segments[0]}/{segments[1]}";
-
-                if (segments.Length >= 5 &&
-                    (segments[2].Equals("tree", StringComparison.OrdinalIgnoreCase) || segments[2].Equals("blob", StringComparison.OrdinalIgnoreCase)))
+                string gitUrl = $"https://github.com/{path[segments[0]]}/{path[segments[1]]}";
+                if (count == 5 && (path[segments[2]].Equals("tree", StringComparison.OrdinalIgnoreCase) ||
+                                   path[segments[2]].Equals("blob", StringComparison.OrdinalIgnoreCase)))
                 {
-                    string repositorySubdirectory = Path.Combine(segments.Skip(4).ToArray());
-                    return (gitUrl, repositorySubdirectory);
+                    ReadOnlySpan<char> directory = path[segments[4]].TrimEnd('/');
+                    if (directory.Contains("//", StringComparison.Ordinal))
+                        return (gitUrl, string.Join(Path.DirectorySeparatorChar, directory.ToString().Split('/', StringSplitOptions.RemoveEmptyEntries)));
+
+                    return (gitUrl, string.Create(directory.Length, directory, static (dest, value) =>
+                        value.Replace(dest, '/', Path.DirectorySeparatorChar)));
                 }
 
                 return (gitUrl, null);
@@ -141,8 +150,7 @@ public sealed partial class FileOperationsUtil : IFileOperationsUtil
             if (!file.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
             {
                 await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                if (_logger.IsEnabled(LogLevel.Information))
-                    _logger.LogInformation("Deleted file: {FilePath}", file);
+                _fileDeleted(_logger, file, null);
             }
         }
 
@@ -155,19 +163,16 @@ public sealed partial class FileOperationsUtil : IFileOperationsUtil
             if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
             {
                 await _directoryUtil.Delete(dir, cancellationToken);
-                if (_logger.IsEnabled(LogLevel.Information))
-                    _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                _directoryDeleted(_logger, dir, null);
             }
         }
     }
 
-    private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
+    private async ValueTask BuildAndPush(string gitDirectory, string srcDirectory, CancellationToken cancellationToken)
     {
-        string projFilePath = Path.Combine(gitDirectory, "src", Constants.Library, $"{Constants.Library}.csproj");
+        string projFilePath = Path.Combine(srcDirectory, Constants.Library + ".csproj");
 
-        await _dotnetUtil.Restore(projFilePath, cancellationToken: cancellationToken);
-
-        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", false, cancellationToken: cancellationToken);
+        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", restore: true, cancellationToken: cancellationToken);
 
         if (!successful)
             throw new InvalidOperationException($"Release build failed for generated client project: {projFilePath}");
